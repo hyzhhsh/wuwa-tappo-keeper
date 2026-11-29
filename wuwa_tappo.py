@@ -92,6 +92,9 @@ MAX_PENDING_CLICKS = 200
 OPEN_DELAY_SEC = 3
 # 开启一个宝箱所需的点击数。
 CHEST_CLICK_COST = 1000
+# 宝箱冷却的默认时长（毫秒，即 30 分钟）。服务端在 /me 中写入新冷却后
+# 会用实测值覆盖，这里只用于开箱后数据尚未刷新时的临时推算。
+CHEST_COOLDOWN_MS = 30 * 60 * 1000
 
 # 一次升阶合成消耗的同品类同稀有度收集物数量。
 SYNTHESIS_MATERIAL_COUNT = 10
@@ -1958,6 +1961,10 @@ class Bot:
         # 已成功开启的宝箱：位置 -> 开箱时使用的就绪时间戳。
         # /me 在开箱后会短暂返回开箱前的旧时间戳，用它避免重复尝试同一个宝箱。
         self.opened_chest_at: dict[str, int] = {}
+        # 刚开启宝箱的本地时刻（服务器时间）与实测冷却时长：
+        # /me 尚未刷新时，用它们推算下一次开箱时间，保证卡片始终有下一箱信息。
+        self.opened_chest_local_ms: dict[str, int] = {}
+        self.chest_cooldown_ms: dict[str, int] = {}
 
         self.next_connect = 0.0
         self.reconnect_delay = 5
@@ -2109,14 +2116,21 @@ class Bot:
             self.pending = 0
 
         self.chests = self.compute_chests(self.me)
-        # 时间戳发生变化说明服务端已写入新的冷却时间，旧的去重标记可以移除。
+        # 时间戳发生变化说明服务端已写入新的冷却时间：顺手记录实测冷却时长，
+        # 然后移除旧的去重标记，之后卡片可以直接展示服务端的真实时间。
         for chest in self.chests:
             place = chest["place"]
             if (
                 place in self.opened_chest_at
                 and self.opened_chest_at[place] != chest["readyAt"]
             ):
+                opened_local = self.opened_chest_local_ms.get(place)
+                if opened_local is not None:
+                    cooldown = chest["readyAt"] - opened_local
+                    if 60_000 <= cooldown <= 6 * 3600_000:
+                        self.chest_cooldown_ms[place] = cooldown
                 del self.opened_chest_at[place]
+                self.opened_chest_local_ms.pop(place, None)
 
     def refresh_me(self) -> None:
         """刷新 /me，开箱成功后检查自动升阶合成。"""
@@ -2150,13 +2164,30 @@ class Bot:
             self.maybe_synthesize()
 
     def upcoming_chest_summary(self) -> Optional[tuple[str, str]]:
-        """返回卡片展示的下一次开箱，跳过刚开启、状态仍可能滞后的宝箱。"""
+        """返回卡片展示的下一次开箱。
+
+        刚开启的宝箱，/me 可能仍返回开箱前的旧时间戳，不能直接参与选择；
+        这里用本地记录的开箱时刻加实测冷却推算其真实就绪时间，
+        避免两张卡片中靠后的一张完全没有“下次开箱”信息。
+        """
+        now = self.server_now_ms()
         visible = []
         for chest in self.chests:
             place = str(chest.get("place"))
-            if self.opened_chest_at.get(place) == to_int(chest.get("readyAt")):
+            if self.opened_chest_at.get(place) != to_int(chest.get("readyAt")):
+                visible.append(chest)
                 continue
-            visible.append(chest)
+
+            opened_local = self.opened_chest_local_ms.get(place)
+            if opened_local is None:
+                continue
+            expected = opened_local + self.chest_cooldown_ms.get(place, CHEST_COOLDOWN_MS)
+            visible.append({
+                "place": place,
+                "readyAt": expected,
+                "readyInMs": max(0, expected - now),
+                "ready": expected <= now,
+            })
         return next_chest_summary(visible)
 
     def maybe_open_chests(self, me: dict) -> bool:
@@ -2236,6 +2267,7 @@ class Bot:
 
             opened = True
             self.opened_chest_at[place] = ready_at
+            self.opened_chest_local_ms[place] = self.server_now_ms()
             if not data:
                 data = {}
             log.debug("开箱响应：%s", json.dumps(data, ensure_ascii=False))
